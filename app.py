@@ -1539,8 +1539,17 @@ class SourcingHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
         sys.stderr.write(f"[HTTP] {self.address_string()} - {format % args}\n")
 
+    def _resolve_path(self) -> str:
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if "__path" in qs and qs["__path"]:
+            return qs["__path"][0]
+        if parsed.path in ("/api/index", "/api/index.py"):
+            return "/"
+        return parsed.path
+
     def do_GET(self) -> None:  # noqa: N802
-        path = urllib.parse.urlparse(self.path).path
+        path = self._resolve_path()
         if path in ("/", "/index.html"):
             self._send_html(200, HTML_PAGE)
             return
@@ -1561,7 +1570,7 @@ class SourcingHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        path = urllib.parse.urlparse(self.path).path
+        path = self._resolve_path()
         if path != "/api/source":
             self._send_json(404, {"error": "Not found"})
             return
