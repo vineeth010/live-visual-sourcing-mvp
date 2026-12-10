@@ -535,15 +535,16 @@ def search_youtube(
 # 3. Rights Classification, Scoring (0-100), and Routing
 # ---------------------------------------------------------------------------
 
-RISKY_OR_NON_NEWS_SIGNALS = {
+RISKY_OR_NON_NEWS_SIGNALS = (
+    "animated", "animation", "anime", "drama", "episode", "manhwa", "recap",
+    "audiobook", "audio book", "漫剧", "短剧", "숏폼", "드라마", "한글자막",
     "ai generated", "ai-generated", "midjourney", "sora", "runway", "veo",
-    "simulation", "simulated", "cgi", "animation", "animated", "anime",
-    "drama", "episode", "full movie", "short film", "parody",
+    "simulation", "simulated", "cgi", "full movie", "short film", "parody",
     "reaction video", "reacts to", "roast", "meme", "remix", "music video", "official video",
     "lyric video", "gameplay", "gta", "minecraft", "roblox", "trailer", "teaser",
     "compilation", "top 10", "prank", "clickbait", "shorts viral",
     "status video", "whatsapp status", "fan made", "fan-made", "reupload",
-}
+)
 
 COMMENTARY_EXPLAINER_SIGNALS = {
     "explained", "explainer", "why ", "analysis", "commentary", "recap",
@@ -582,10 +583,11 @@ def classify_rights(video: dict[str, Any]) -> tuple[str, str, str]:
                Never award Green from a channel name or title.
     """
     title_low = video.get("title", "").lower()
+    chan_low = video.get("channel_title", video.get("owner", "")).lower()
     desc_low = video.get("description", "").lower()
-    combined = f"{title_low} {desc_low}"
+    combined = f"{title_low} {chan_low} {desc_low}"
 
-    # 1. Red: clearly unusable non-news/synthetic/entertainment content
+    # 1. Red: clearly unusable non-news/synthetic/entertainment content (consistent across title, channel, description)
     for sig in RISKY_OR_NON_NEWS_SIGNALS:
         if sig in combined:
             return (
@@ -621,7 +623,7 @@ def classify_rights(video: dict[str, Any]) -> tuple[str, str, str]:
     return ("Red", "", "Unverified source without clear rights basis.")
 
 
-def score_video(video: dict[str, Any], parsed: dict[str, Any], label: str) -> tuple[int, list[str]]:
+def score_video(video: dict[str, Any], parsed: dict[str, Any], label: str) -> tuple[int, list[str], int]:
     """Compute a transparent 0-100 confidence score (no bonus for unverified channel names)."""
     title_low = video.get("title", "").lower()
     desc_low = video.get("description", "").lower()
@@ -629,6 +631,7 @@ def score_video(video: dict[str, Any], parsed: dict[str, Any], label: str) -> tu
 
     reasons: list[str] = []
     score = 0
+    topic_match_score = 0
 
     # 1. Keyword relevance (0-55 pts)
     keywords = [k for k in parsed.get("keywords", []) if len(k) >= 3]
@@ -638,6 +641,7 @@ def score_video(video: dict[str, Any], parsed: dict[str, Any], label: str) -> tu
         title_ratio = title_hits / len(keywords)
         body_ratio = body_hits / len(keywords)
         kw_pts = min(55, int(round(title_ratio * 35 + body_ratio * 20)))
+        topic_match_score = kw_pts
         score += kw_pts
         reasons.append(f"topic match {body_hits}/{len(keywords)} keywords (+{kw_pts})")
 
@@ -672,7 +676,7 @@ def score_video(video: dict[str, Any], parsed: dict[str, Any], label: str) -> tu
         score += 5
 
     score = max(0, min(100, score))
-    return score, reasons
+    return score, reasons, topic_match_score
 
 
 def one_line_description(video: dict[str, Any]) -> str:
@@ -692,13 +696,14 @@ def evaluate_and_route(
     mid_threshold: int = 70,
 ) -> dict[str, Any]:
     """
-    Apply strict IST time-window check, rights labeling, confidence scoring, and routing in exact order:
+    Apply strict IST time-window check, relevance floor, rights labeling, confidence scoring, and routing:
       0. Outside IST window -> Rejected bucket
-      1. Red (any score) -> Rejected bucket, with reason
-      2. Yellow (any score) -> Editor Queue Section A ("Yellow: editor must decide.")
-      3. Green or Blue, score >= 80 -> Visual Table ("Ready")
-      4. Green or Blue, score 70-79 -> Editor Queue Section B ("Lower confidence 70-79: editor to confirm.")
-      5. Green or Blue, score < 70 -> Rejected bucket, with reason
+      1. Topic match score == 0 -> Rejected bucket ("No topic match to the script."), every label incl. Yellow
+      2. Red (any score) -> Rejected bucket, with reason
+      3. Yellow (any score) -> Editor Queue Section A ("Yellow: editor must decide.")
+      4. Green or Blue, score >= 80 -> Visual Table ("Ready")
+      5. Green or Blue, score 70-79 -> Editor Queue Section B ("Lower confidence 70-79: editor to confirm.")
+      6. Green or Blue, score < 70 -> Rejected bucket, with reason
     """
     tz = get_ist_tz(window["timezone"])
     start_ist: datetime = window["start_ist"]
@@ -715,7 +720,7 @@ def evaluate_and_route(
         posted_ist_str = pub_ist.strftime("%d %b %Y, %H:%M IST") if pub_ist else "Unknown"
 
         label, credit_line, rights_note = classify_rights(vid)
-        score, score_reasons = score_video(vid, parsed, label)
+        score, score_reasons, topic_match_score = score_video(vid, parsed, label)
         footage_flag = is_event_footage(vid)
 
         item = {
@@ -730,6 +735,7 @@ def evaluate_and_route(
             "label": label,
             "rights_note": rights_note,
             "score": score,
+            "topic_match_score": topic_match_score,
             "score_breakdown": "; ".join(score_reasons),
             "is_footage": footage_flag,
             "status": "",
@@ -745,14 +751,21 @@ def evaluate_and_route(
             rejected.append(item)
             continue
 
-        # Rule 1: Red (any score) -> Rejected
+        # Rule 1 (Relevance floor): Zero topic match -> Rejected for every label including Yellow
+        if topic_match_score == 0:
+            item["status"] = "Rejected"
+            item["rejection_reason"] = "No topic match to the script."
+            rejected.append(item)
+            continue
+
+        # Rule 2: Red (any score) -> Rejected
         if label == "Red":
             item["status"] = "Rejected"
             item["rejection_reason"] = f"Red rights label: {rights_note}"
             rejected.append(item)
             continue
 
-        # Rule 2: Yellow (any score, including below 70) -> Editor Queue Section A
+        # Rule 3: Yellow (any score, including below 70) -> Editor Queue Section A
         if label == "Yellow":
             item["status"] = "Pending editor decision (Yellow)"
             editor_queue_yellow.append(item)
@@ -1773,7 +1786,9 @@ def run_prd_tests() -> int:
     yellow_low_in_sec_a = [x for x in r2["editor_queue_yellow"] if x["score"] < 70]
     yellow_in_rejected = [
         x for x in r2["rejected"]
-        if x["label"] == "Yellow" and "Outside today's IST time window" not in x.get("rejection_reason", "")
+        if x["label"] == "Yellow"
+        and "Outside today's IST time window" not in x.get("rejection_reason", "")
+        and x.get("rejection_reason") != "No topic match to the script."
     ]
     ok2 = (
         not r2["blocked"]
