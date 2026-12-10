@@ -219,9 +219,14 @@ def parse_script(script: str) -> dict[str, Any]:
             "private_names_redacted": [],
         }
 
-    # Summarize "what happened" as the first sentence (trimmed to 140 chars)
-    first_sentence = re.split(r"(?<=[.!?])\s+", cleaned)[0].strip()
-    what_happened = first_sentence[:140] + ("…" if len(first_sentence) > 140 else "")
+    # Summarize "what happened" without 140-char ellipsis truncation (end at last full sentence within 200 chars)
+    sentences_all = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    first_sentence = sentences_all[0] if sentences_all else cleaned
+    if len(first_sentence) <= 200:
+        what_happened = first_sentence
+    else:
+        cut = first_sentence[:200].rsplit(" ", 1)[0].rstrip(",;:")
+        what_happened = cut if cut else first_sentence[:200]
 
     # 2. When (Priority 2)
     when_patterns = [
@@ -765,6 +770,13 @@ def evaluate_and_route(
             rejected.append(item)
             continue
 
+        # Rule 2b (Auto-reject commentary): non-footage rejected for every label except Red
+        if not footage_flag:
+            item["status"] = "Rejected"
+            item["rejection_reason"] = "Commentary or explainer, not event footage."
+            rejected.append(item)
+            continue
+
         # Rule 3: Yellow (any score, including below 70) -> Editor Queue Section A
         if label == "Yellow":
             item["status"] = "Pending editor decision (Yellow)"
@@ -814,13 +826,21 @@ def build_storyboard(script: str, parsed: dict[str, Any], table_rows: list[dict[
     Commentary, explainer, or recap videos are never referenced as scene visuals.
     """
     fields = parsed["fields"]
-    what = fields.get("what_happened") or script.strip()[:120]
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", script.strip()) if s.strip()]
+    first_sentence = sentences[0] if sentences else script.strip()
+    what = fields.get("what_happened") or first_sentence
     where = fields.get("where")
     when = fields.get("when") or f"today ({window['date_label']}, assumed)"
     who = fields.get("who")
     how = fields.get("how")
 
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", script.strip()) if s.strip()]
+    def trim_word_boundary(text: str, limit: int) -> str:
+        text = text.strip()
+        if len(text) <= limit:
+            return text
+        cut = text[:limit].rsplit(" ", 1)[0].rstrip(",;:")
+        return cut if cut else text[:limit]
+
     footage_rows = [r for r in table_rows if r.get("is_footage", False)]
 
     def visual_ref(idx: int) -> dict[str, Any]:
@@ -850,17 +870,17 @@ def build_storyboard(script: str, parsed: dict[str, Any], table_rows: list[dict[
             if where
             else "Wide establishing shot of the incident scene (location not given — hypothesised framing)."
         ),
-        "caption": sentences[0] if sentences else what,
+        "caption": first_sentence if len(first_sentence) <= 200 else trim_word_boundary(first_sentence, 200),
         **ref0,
     })
 
-    # Scene 2: Core Incident Detail
+    # Scene 2: Core Incident Detail (must not repeat Scene 1)
     ref1 = visual_ref(1)
     scenes.append({
         "scene_num": 2,
         "title": "Core Incident Footage",
         "visual_direction": f"Closer on-the-ground angle capturing what happened ({when}).",
-        "caption": sentences[1] if len(sentences) > 1 else f"Developing now: {what}",
+        "caption": f"Developing: {trim_word_boundary(first_sentence, 90)}",
         **ref1,
     })
 
@@ -970,6 +990,14 @@ def run_pipeline(
     if api_error:
         all_pins.append({"field": "YouTube API Error", "message": api_error})
 
+    has_queued_candidates = bool(routed["editor_queue_yellow"] or routed["editor_queue_lower_conf"])
+    if routed["table_rows"]:
+        table_empty_msg = None
+    elif has_queued_candidates:
+        table_empty_msg = "No items approved yet. Approve items in the editor queue below to add them here."
+    else:
+        table_empty_msg = "No real visuals found in the time window."
+
     return {
         "blocked": False,
         "time_window": {
@@ -983,9 +1011,7 @@ def run_pipeline(
         "api_configured": bool(api_key),
         "api_error": api_error,
         "table_rows": routed["table_rows"],
-        "table_empty_message": (
-            "No real visuals found in the time window." if not routed["table_rows"] else None
-        ),
+        "table_empty_message": table_empty_msg,
         "editor_queue_yellow": routed["editor_queue_yellow"],
         "editor_queue_lower_conf": routed["editor_queue_lower_conf"],
         "rejected": routed["rejected"],
@@ -1496,7 +1522,10 @@ function renderAll() {
   // Table A
   document.getElementById("tableCount").textContent = `${state.table_rows.length} visual(s)`;
   if (state.table_rows.length === 0) {
-    document.getElementById("tableEmpty").textContent = state.table_empty_message || "No real visuals found in the time window.";
+    const emptyMsg = totalQ > 0
+      ? "No items approved yet. Approve items in the editor queue below to add them here."
+      : "No real visuals found in the time window.";
+    document.getElementById("tableEmpty").textContent = emptyMsg;
     document.getElementById("tableEmpty").style.display = "block";
     document.getElementById("tableWrap").style.display = "none";
   } else {
@@ -1710,6 +1739,7 @@ def run_prd_tests() -> int:
         all_yellow_in_sec_a = all(x["label"] == "Yellow" for x in r1["editor_queue_yellow"]) and not any(
             x["label"] == "Yellow" for x in r1["table_rows"] + r1["editor_queue_lower_conf"] + r1["rejected"]
             if "Outside today's IST time window" not in x.get("rejection_reason", "")
+            and x.get("rejection_reason") not in ("No topic match to the script.", "Commentary or explainer, not event footage.")
         )
         blue_have_credit = all(bool(x["credit_line"]) for x in all_t1 if x["label"] == "Blue")
         no_commentary_in_sb = all(
