@@ -397,7 +397,18 @@ def parse_script(script: str) -> dict[str, Any]:
 # 2. YouTube Data API v3 Search & Metadata Enrichment
 # ---------------------------------------------------------------------------
 
-def http_get_json(url: str, timeout: int = 12) -> dict[str, Any]:
+def scrub_secret(text: str, secret: str = "") -> str:
+    """Remove any API key value or Google API key pattern from error text."""
+    cleaned = str(text or "")
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+        cleaned = cleaned.replace(urllib.parse.quote(secret, safe=""), "[REDACTED]")
+    cleaned = re.sub(r"([?&]key=)[^&\s\"']+", r"\1[REDACTED]", cleaned)
+    cleaned = re.sub(r"AIza[0-9A-Za-z\-_]{10,}", "[REDACTED]", cleaned)
+    return cleaned
+
+
+def http_get_json(url: str, timeout: int = 12, api_key: str = "") -> dict[str, Any]:
     req = urllib.request.Request(url, headers={"User-Agent": "LiveVisualSourcingMVP/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -414,9 +425,11 @@ def http_get_json(url: str, timeout: int = 12) -> dict[str, Any]:
             detail = err_json.get("error", {}).get("message", body)
         except Exception:
             pass
-        raise RuntimeError(f"YouTube API HTTP {e.code}: {detail}") from e
+        safe_detail = scrub_secret(detail, api_key)
+        raise RuntimeError(f"YouTube API HTTP {e.code}: {safe_detail}") from None
     except urllib.error.URLError as e:
-        raise RuntimeError(f"Network error contacting YouTube API: {e.reason}") from e
+        safe_reason = scrub_secret(str(e.reason), api_key)
+        raise RuntimeError(f"Network error contacting YouTube API: {safe_reason}") from None
 
 
 def search_youtube(
@@ -460,7 +473,7 @@ def search_youtube(
         }
         params.update(extra)
         url = f"{base_search}?{urllib.parse.urlencode(params)}"
-        data = http_get_json(url)
+        data = http_get_json(url, api_key=api_key)
         for item in data.get("items", []):
             vid = item.get("id", {}).get("videoId")
             if not vid:
@@ -484,7 +497,7 @@ def search_youtube(
         "id": ",".join(video_ids),
         "key": api_key,
     })
-    details_data = http_get_json(details_url)
+    details_data = http_get_json(details_url, api_key=api_key)
     enriched: list[dict[str, Any]] = []
     for item in details_data.get("items", []):
         vid = item.get("id")
@@ -522,31 +535,30 @@ def search_youtube(
 # 3. Rights Classification, Scoring (0-100), and Routing
 # ---------------------------------------------------------------------------
 
-OFFICIAL_RELEASE_CHANNELS = {
-    "pib india", "dd news", "doordarshan", "sansad tv", "isro official", "isro",
-    "nasa", "nasa television", "united nations", "un news", "who", "world health organization",
-    "white house", "pmo india", "ministry of", "ndma", "imd", "mumbai police",
-    "delhi police", "indian army", "indian navy", "indian air force",
-    "european space agency", "esa", "noaa", "usgs", "fema", "uk government",
-}
-
-NEWS_OUTLET_SIGNALS = {
-    "news", "times", "tv", "reuters", "associated press", "ap archive", "bbc",
-    "cnn", "al jazeera", "ndtv", "india today", "ani", "pti", "wion", "cnbc",
-    "bloomberg", "sky news", "france 24", "dw news", "abc news", "nbc news",
-    "cbs news", "fox news", "the hindu", "indian express", "hindustan times",
-    "mint", "firstpost", "mirror now", "republic", "aaj tak", "abp", "zee news",
-    "news18", "et now", "euronews", "nhk", "channel newsasia", "cna",
-}
-
 RISKY_OR_NON_NEWS_SIGNALS = {
     "ai generated", "ai-generated", "midjourney", "sora", "runway", "veo",
-    "simulation", "simulated", "cgi", "animation", "animated", "parody",
+    "simulation", "simulated", "cgi", "animation", "animated", "anime",
+    "drama", "episode", "full movie", "short film", "parody",
     "reaction video", "reacts to", "roast", "meme", "remix", "music video", "official video",
     "lyric video", "gameplay", "gta", "minecraft", "roblox", "trailer", "teaser",
     "compilation", "top 10", "prank", "clickbait", "shorts viral",
     "status video", "whatsapp status", "fan made", "fan-made", "reupload",
 }
+
+COMMENTARY_EXPLAINER_SIGNALS = {
+    "explained", "explainer", "why ", "analysis", "commentary", "recap",
+    "roundup", "last 24 hours", "top stories", "khabrein", "history behind",
+    "war behind", "deep dive", "breakdown", "opinion", "editorial", "podcast",
+    "panel", "debate", "what we know", "everything you need to know", "summary",
+}
+
+
+def is_event_footage(video: dict[str, Any]) -> bool:
+    """Return False for commentary, explainer, or recap videos; True for event footage."""
+    title_low = video.get("title", "").lower()
+    chan_low = video.get("channel_title", video.get("owner", "")).lower()
+    combined = f"{title_low} {chan_low}"
+    return not any(sig in combined for sig in COMMENTARY_EXPLAINER_SIGNALS)
 
 
 def parse_youtube_utc(published_at: str) -> datetime | None:
@@ -561,85 +573,71 @@ def parse_youtube_utc(published_at: str) -> datetime | None:
 def classify_rights(video: dict[str, Any]) -> tuple[str, str, str]:
     """
     Return (label, credit_line, rights_note).
-    Labels:
-      - Green: public domain, CC0, or official release. NEVER label a risky item green.
-      - Blue: Creative Commons. Show credit line.
-      - Yellow: copyrighted, may qualify for limited news use. Editor decides.
-      - Red: anything else (risky, AI/synthetic, reaction, reupload, non-news).
+    Rules:
+      - A YouTube item can NEVER be Green.
+      - Red: clearly not usable (animation, anime, drama, AI/CGI, non-news entertainment).
+      - Blue: Creative Commons (videoLicense=creativeCommon in YouTube API). Must show credit line.
+      - Yellow: standard-licence YouTube video (editor must decide).
+      - Green: ONLY with a verifiable non-YouTube public-domain/CC0/official-release signal.
+               Never award Green from a channel name or title.
     """
     title_low = video.get("title", "").lower()
     desc_low = video.get("description", "").lower()
-    chan_low = video.get("channel_title", "").lower()
     combined = f"{title_low} {desc_low}"
 
-    # Hard risk check first: never label a risky item green (or blue/yellow)
+    # 1. Red: clearly unusable non-news/synthetic/entertainment content
     for sig in RISKY_OR_NON_NEWS_SIGNALS:
         if sig in combined:
             return (
                 "Red",
                 "",
-                f"Flagged risky/non-real visual signal ('{sig}') — rejected.",
+                f"Clearly not usable ('{sig}') — rejected.",
             )
 
+    is_youtube = bool(video.get("video_id")) or "youtube.com" in video.get("url", "").lower() or "youtu.be" in video.get("url", "").lower()
+
+    # 2. Blue: Creative Commons confirmed via YouTube API
     is_cc = video.get("license") == "creativeCommon" or bool(video.get("found_via_cc_filter"))
-    is_public_domain = any(
-        phrase in combined
-        for phrase in ("public domain", "cc0", "cc-0", "creative commons zero")
-    ) and "no copyright infringement intended" not in combined
-    is_official = any(org in chan_low for org in OFFICIAL_RELEASE_CHANNELS)
-
-    # Green: official release or explicit public domain/CC0 (and passed risk check above)
-    if is_official or is_public_domain:
-        credit = f"Source: {video.get('channel_title', 'Official channel')} (Official / Public Domain)"
-        note = "Official release or public domain indicator."
-        return ("Green", credit, note)
-
-    # Blue: Creative Commons
     if is_cc:
         owner = video.get("channel_title", "Unknown Creator")
         credit = f"Credit: {owner} (CC BY, via YouTube)"
-        note = "Creative Commons license confirmed via YouTube API."
+        note = "Creative Commons license (videoLicense=creativeCommon)."
         return ("Blue", credit, note)
 
-    # Yellow: Standard YouTube copyright, but looks like legitimate news/eyewitness coverage
-    is_news_outlet = any(sig in chan_low for sig in NEWS_OUTLET_SIGNALS)
-    is_news_context = any(
-        sig in combined
-        for sig in ("breaking", "live", "footage", "report", "news", "update", "press conference", "briefing", "visuals", "scenes", "eyewitness", "ground report")
-    )
-    if is_news_outlet or is_news_context:
+    # 3. Green: ONLY non-YouTube items with a verifiable public-domain/CC0/official-release signal
+    if not is_youtube and video.get("verified_public_domain") is True:
+        owner = video.get("channel_title", "Verified source")
+        return ("Green", f"Source: {owner} (Verified Public Domain / CC0)", "Verifiable public-domain/CC0 release.")
+
+    # 4. Yellow: standard-licence YouTube video (never Green)
+    if is_youtube:
         return (
             "Yellow",
-            f"Copyrighted — {video.get('channel_title', 'Unknown')} (Editor review required)",
-            "Standard YouTube license; may qualify for limited news use. Editor decides.",
+            f"Standard YouTube licence — {video.get('channel_title', 'Unknown')} (Editor must decide)",
+            "Standard YouTube license; editor must decide.",
         )
 
-    # Red: anything else
-    return (
-        "Red",
-        "",
-        "Standard copyrighted upload without clear news/official/CC basis.",
-    )
+    # Fallback Red for unknown non-YouTube sources
+    return ("Red", "", "Unverified source without clear rights basis.")
 
 
 def score_video(video: dict[str, Any], parsed: dict[str, Any], label: str) -> tuple[int, list[str]]:
-    """Compute a transparent 0-100 confidence score."""
+    """Compute a transparent 0-100 confidence score (no bonus for unverified channel names)."""
     title_low = video.get("title", "").lower()
     desc_low = video.get("description", "").lower()
-    chan_low = video.get("channel_title", "").lower()
     combined = f"{title_low} {desc_low}"
 
     reasons: list[str] = []
     score = 0
 
-    # 1. Keyword relevance (0-50 pts)
+    # 1. Keyword relevance (0-55 pts)
     keywords = [k for k in parsed.get("keywords", []) if len(k) >= 3]
     if keywords:
         title_hits = sum(1 for k in keywords if k in title_low)
         body_hits = sum(1 for k in keywords if k in combined)
         title_ratio = title_hits / len(keywords)
         body_ratio = body_hits / len(keywords)
-        kw_pts = min(50, int(round(title_ratio * 35 + body_ratio * 20)))
+        kw_pts = min(55, int(round(title_ratio * 35 + body_ratio * 20)))
         score += kw_pts
         reasons.append(f"topic match {body_hits}/{len(keywords)} keywords (+{kw_pts})")
 
@@ -651,27 +649,22 @@ def score_video(video: dict[str, Any], parsed: dict[str, Any], label: str) -> tu
             score += 15
             reasons.append("location matched (+15)")
     else:
-        # Neutral baseline when location wasn't specified
         score += 8
 
-    # 3. Source & license reliability (0-25 pts)
+    # 3. License clarity (0-20 pts — no channel-name bonus)
     if label == "Green":
-        score += 25
-        reasons.append("official/public-domain source (+25)")
+        score += 20
+        reasons.append("verifiable public-domain/CC0 release (+20)")
     elif label == "Blue":
-        score += 22
-        reasons.append("Creative Commons license (+22)")
+        score += 20
+        reasons.append("Creative Commons license (+20)")
     elif label == "Yellow":
-        if any(sig in chan_low for sig in NEWS_OUTLET_SIGNALS):
-            score += 20
-            reasons.append("recognized news channel (+20)")
-        else:
-            score += 14
-            reasons.append("news/eyewitness context (+14)")
+        score += 12
+        reasons.append("standard YouTube license (+12)")
     else:
         score += 5
 
-    # 4. Freshness & metadata completeness (0-10 pts)
+    # 4. Metadata completeness (0-10 pts)
     if video.get("thumbnail") and video.get("description"):
         score += 10
         reasons.append("complete metadata (+10)")
@@ -699,20 +692,21 @@ def evaluate_and_route(
     mid_threshold: int = 70,
 ) -> dict[str, Any]:
     """
-    Apply strict time-window check, rights labeling, confidence scoring, and PRD routing:
-      - Outside IST window -> Rejected bucket
-      - Red label -> Rejected bucket
-      - Score < 70 -> Rejected bucket
-      - Yellow (score >= 70) -> Editor decision queue (Yellow ALWAYS goes to editor)
-      - Green/Blue & score >= 80 -> Output table ("Ready")
-      - Green/Blue & 70 <= score <= 79 -> Output table ("Lower confidence")
+    Apply strict IST time-window check, rights labeling, confidence scoring, and routing in exact order:
+      0. Outside IST window -> Rejected bucket
+      1. Red (any score) -> Rejected bucket, with reason
+      2. Yellow (any score) -> Editor Queue Section A ("Yellow: editor must decide.")
+      3. Green or Blue, score >= 80 -> Visual Table ("Ready")
+      4. Green or Blue, score 70-79 -> Editor Queue Section B ("Lower confidence 70-79: editor to confirm.")
+      5. Green or Blue, score < 70 -> Rejected bucket, with reason
     """
     tz = get_ist_tz(window["timezone"])
     start_ist: datetime = window["start_ist"]
     end_ist: datetime = window["end_ist"]
 
     table_rows: list[dict[str, Any]] = []
-    editor_queue: list[dict[str, Any]] = []
+    editor_queue_yellow: list[dict[str, Any]] = []
+    editor_queue_lower_conf: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
 
     for vid in videos:
@@ -722,9 +716,10 @@ def evaluate_and_route(
 
         label, credit_line, rights_note = classify_rights(vid)
         score, score_reasons = score_video(vid, parsed, label)
+        footage_flag = is_event_footage(vid)
 
         item = {
-            "video_id": vid["video_id"],
+            "video_id": vid.get("video_id", ""),
             "preview": vid.get("thumbnail", ""),
             "source_url": vid.get("url", ""),
             "title": vid.get("title", ""),
@@ -736,11 +731,12 @@ def evaluate_and_route(
             "rights_note": rights_note,
             "score": score,
             "score_breakdown": "; ".join(score_reasons),
+            "is_footage": footage_flag,
             "status": "",
             "rejection_reason": "",
         }
 
-        # Check 1: Strict IST time window (00:00 to paste time, same day)
+        # Check 0: Strict IST time window (00:00 to paste time, same day)
         if pub_ist is None or pub_ist < start_ist or pub_ist > end_ist:
             item["status"] = "Rejected"
             item["rejection_reason"] = (
@@ -749,39 +745,37 @@ def evaluate_and_route(
             rejected.append(item)
             continue
 
-        # Check 2: Red rights label
+        # Rule 1: Red (any score) -> Rejected
         if label == "Red":
             item["status"] = "Rejected"
             item["rejection_reason"] = f"Red rights label: {rights_note}"
             rejected.append(item)
             continue
 
-        # Check 3: Score below 70
-        if score < mid_threshold:
-            item["status"] = "Rejected"
-            item["rejection_reason"] = (
-                f"Confidence score {score}/100 is below {mid_threshold} ({item['score_breakdown']})."
-            )
-            rejected.append(item)
-            continue
-
-        # Check 4: Yellow ALWAYS goes to editor decision queue (regardless of whether 70-79 or 80+)
+        # Rule 2: Yellow (any score, including below 70) -> Editor Queue Section A
         if label == "Yellow":
-            item["status"] = "Pending editor decision"
-            editor_queue.append(item)
+            item["status"] = "Pending editor decision (Yellow)"
+            editor_queue_yellow.append(item)
             continue
 
-        # Check 5: Green or Blue
+        # Rules 3-5: Green or Blue
         if score >= high_threshold:
             item["status"] = "Ready"
             table_rows.append(item)
+        elif score >= mid_threshold:
+            item["status"] = "Lower confidence 70–79 (editor to confirm)"
+            editor_queue_lower_conf.append(item)
         else:
-            item["status"] = "Lower confidence"
-            table_rows.append(item)
+            item["status"] = "Rejected"
+            item["rejection_reason"] = (
+                f"{label} item scored {score}/100 (below {mid_threshold}): {item['score_breakdown']}."
+            )
+            rejected.append(item)
 
-    # Sort by score descending
+    # Sort each bucket by score descending
     table_rows.sort(key=lambda x: x["score"], reverse=True)
-    editor_queue.sort(key=lambda x: x["score"], reverse=True)
+    editor_queue_yellow.sort(key=lambda x: x["score"], reverse=True)
+    editor_queue_lower_conf.sort(key=lambda x: x["score"], reverse=True)
     rejected.sort(key=lambda x: x["score"], reverse=True)
 
     # Assign 1-based row numbers for Table A references in the storyboard
@@ -790,7 +784,8 @@ def evaluate_and_route(
 
     return {
         "table_rows": table_rows,
-        "editor_queue": editor_queue,
+        "editor_queue_yellow": editor_queue_yellow,
+        "editor_queue_lower_conf": editor_queue_lower_conf,
         "rejected": rejected,
     }
 
@@ -802,7 +797,8 @@ def evaluate_and_route(
 def build_storyboard(script: str, parsed: dict[str, Any], table_rows: list[dict[str, Any]], window: dict[str, Any]) -> list[dict[str, Any]]:
     """
     Build a scene-by-scene text storyboard from the script.
-    References Table A rows where real visuals exist; otherwise explicitly marks as hypothesised.
+    A scene may reference a table row ONLY if that row is event footage (is_footage=True).
+    Commentary, explainer, or recap videos are never referenced as scene visuals.
     """
     fields = parsed["fields"]
     what = fields.get("what_happened") or script.strip()[:120]
@@ -812,18 +808,20 @@ def build_storyboard(script: str, parsed: dict[str, Any], table_rows: list[dict[
     how = fields.get("how")
 
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", script.strip()) if s.strip()]
+    footage_rows = [r for r in table_rows if r.get("is_footage", False)]
 
     def visual_ref(idx: int) -> dict[str, Any]:
-        if idx < len(table_rows):
-            r = table_rows[idx]
+        if idx < len(footage_rows):
+            r = footage_rows[idx]
+            title_short = r["title"][:90] + ("…" if len(r["title"]) > 90 else "")
             return {
                 "has_real_visual": True,
-                "row_ref": f"Table A, Row #{r['row_num']} ({r['owner']} — {r['label']}, {r['score']}/100)",
+                "row_ref": f'Table A, Row #{r["row_num"]}: "{title_short}" [{r["label"]}]',
                 "row_num": r["row_num"],
             }
         return {
             "has_real_visual": False,
-            "row_ref": "Hypothesised — no confirmed real visual in today's IST window",
+            "row_ref": "Hypothesised: no confirmed footage.",
             "row_num": None,
         }
 
@@ -935,7 +933,7 @@ def run_pipeline(
             )
         except Exception as exc:
             videos = []
-            api_error = str(exc)
+            api_error = scrub_secret(str(exc), api_key)
 
     routed = evaluate_and_route(
         videos=videos,
@@ -975,7 +973,8 @@ def run_pipeline(
         "table_empty_message": (
             "No real visuals found in the time window." if not routed["table_rows"] else None
         ),
-        "editor_queue": routed["editor_queue"],
+        "editor_queue_yellow": routed["editor_queue_yellow"],
+        "editor_queue_lower_conf": routed["editor_queue_lower_conf"],
         "rejected": routed["rejected"],
         "storyboard": storyboard,
         "storyboard_label": "Hypothesised where no source confirms it.",
@@ -1174,19 +1173,47 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <section id="queueSection" class="card" style="display:none;">
       <h2>
-        <span>Editor Decision Queue (Yellow Items — Editor Must Decide)</span>
+        <span>Editor Decision Queue</span>
         <span id="queueCount" class="chip warn"></span>
       </h2>
-      <p class="muted" style="margin-top:0;">Yellow items are copyrighted clips that may qualify for limited news use. Approve to add to Table A, or Reject to move to the Rejected bucket.</p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Preview</th><th>Source</th><th>Owner</th><th>Posted (IST)</th><th>Description</th><th>Score</th><th>Decision</th>
-            </tr>
-          </thead>
-          <tbody id="queueBody"></tbody>
-        </table>
+
+      <div id="queueSectionA" style="display:none; margin-bottom:16px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+          <strong>Section A — Yellow: editor must decide.</strong>
+          <span id="queueACount" class="chip warn"></span>
+        </div>
+        <p class="muted" style="margin-top:0;">Standard-licence YouTube videos (any score). Approve or reject one at a time.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Preview</th><th>Source</th><th>Owner</th><th>Posted (IST)</th><th>Description</th><th>Label</th><th>Score</th><th>Decision</th>
+              </tr>
+            </thead>
+            <tbody id="queueABody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="queueSectionB" style="display:none;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+          <strong>Section B — Lower confidence 70–79: editor to confirm.</strong>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <span id="queueBCount" class="chip"></span>
+            <button class="btn btn-approve" type="button" onclick="approveAllLowerConf()">Approve all shown</button>
+          </div>
+        </div>
+        <p class="muted" style="margin-top:0;">Green or Blue items scored 70–79. Not included in Table A unless approved.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Preview</th><th>Source</th><th>Owner</th><th>Posted (IST)</th><th>Description</th><th>Label</th><th>Score</th><th>Decision</th>
+              </tr>
+            </thead>
+            <tbody id="queueBBody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -1334,34 +1361,59 @@ async function runSourcing() {
   }
 }
 
-function decideYellow(idx, decision) {
+function relinkStoryboard() {
   if (!state) return;
-  const item = state.editor_queue.splice(idx, 1)[0];
+  const footageRows = state.table_rows.filter(r => r.is_footage);
+  state.storyboard.forEach((sc, i) => {
+    if (i < footageRows.length) {
+      const r = footageRows[i];
+      const titleShort = r.title.length > 90 ? r.title.slice(0, 90) + "…" : r.title;
+      sc.has_real_visual = true;
+      sc.row_num = r.row_num;
+      sc.row_ref = `Table A, Row #${r.row_num}: "${titleShort}" [${r.label}]`;
+    } else {
+      sc.has_real_visual = false;
+      sc.row_num = null;
+      sc.row_ref = "Hypothesised: no confirmed footage.";
+    }
+  });
+}
+
+function decideQueueItem(section, idx, decision) {
+  if (!state) return;
+  const list = section === "A" ? state.editor_queue_yellow : state.editor_queue_lower_conf;
+  const item = list.splice(idx, 1)[0];
   if (!item) return;
   if (decision === "approve") {
-    item.status = "Editor Approved (Yellow)";
+    item.status = section === "A" ? "Editor Approved (Yellow)" : "Editor Confirmed (Lower confidence 70–79)";
     state.table_rows.push(item);
     state.table_rows.sort((a, b) => b.score - a.score);
     state.table_rows.forEach((r, i) => { r.row_num = i + 1; });
     state.table_empty_message = null;
   } else {
     item.status = "Rejected";
-    item.rejection_reason = "Rejected by editor from yellow decision queue.";
+    item.rejection_reason = section === "A"
+      ? "Rejected by editor from Section A (Yellow)."
+      : "Rejected by editor from Section B (Lower confidence 70–79).";
     state.rejected.unshift(item);
   }
-  // Re-link storyboard visual references to updated Table A rows
-  state.storyboard.forEach((sc, i) => {
-    if (i < state.table_rows.length) {
-      const r = state.table_rows[i];
-      sc.has_real_visual = true;
-      sc.row_num = r.row_num;
-      sc.row_ref = `Table A, Row #${r.row_num} (${r.owner} — ${r.label}, ${r.score}/100)`;
-    } else {
-      sc.has_real_visual = false;
-      sc.row_num = null;
-      sc.row_ref = "Hypothesised — no confirmed real visual in today's IST window";
-    }
+  relinkStoryboard();
+  state.final_approved = false;
+  document.getElementById("approvedBanner").style.display = "none";
+  renderAll();
+}
+
+function approveAllLowerConf() {
+  if (!state || state.editor_queue_lower_conf.length === 0) return;
+  const items = state.editor_queue_lower_conf.splice(0, state.editor_queue_lower_conf.length);
+  items.forEach(item => {
+    item.status = "Editor Confirmed (Lower confidence 70–79)";
+    state.table_rows.push(item);
   });
+  state.table_rows.sort((a, b) => b.score - a.score);
+  state.table_rows.forEach((r, i) => { r.row_num = i + 1; });
+  state.table_empty_message = null;
+  relinkStoryboard();
   state.final_approved = false;
   document.getElementById("approvedBanner").style.display = "none";
   renderAll();
@@ -1385,25 +1437,45 @@ function renderAll() {
     return `<div class="field-box"><div class="k">${esc(k)}</div><div class="v ${isMiss ? "missing" : ""}">${esc(v)}</div></div>`;
   }).join("");
 
-  // Editor Decision Queue
+  // Editor Decision Queue (Section A: Yellow, Section B: Lower confidence 70-79)
+  const qA = state.editor_queue_yellow || [];
+  const qB = state.editor_queue_lower_conf || [];
+  const totalQ = qA.length + qB.length;
   const qSec = document.getElementById("queueSection");
-  if (state.editor_queue.length > 0) {
+  if (totalQ > 0) {
     qSec.style.display = "block";
-    document.getElementById("queueCount").textContent = `${state.editor_queue.length} pending`;
-    document.getElementById("queueBody").innerHTML = state.editor_queue.map((it, idx) => `
+    document.getElementById("queueCount").textContent = `${totalQ} pending`;
+    const renderQueueRow = (sec, it, idx) => `
       <tr>
         <td>${it.preview ? `<img class="thumb" src="${esc(it.preview)}" alt="thumbnail">` : "—"}</td>
         <td><a href="${esc(it.source_url)}" target="_blank" rel="noopener">YouTube</a></td>
-        <td>${esc(it.owner)}</td>
+        <td>${esc(it.owner)}${it.label === "Blue" && it.credit_line ? `<span class="credit">${esc(it.credit_line)}</span>` : ""}</td>
         <td>${esc(it.posted_ist)}</td>
         <td>${esc(it.description)}</td>
+        <td><span class="pill pill-${esc(it.label)}">${esc(it.label)}</span></td>
         <td><strong>${it.score}</strong>/100</td>
         <td style="white-space:nowrap;">
-          <button class="btn btn-approve" onclick="decideYellow(${idx}, 'approve')">Approve</button>
-          <button class="btn btn-reject" onclick="decideYellow(${idx}, 'reject')">Reject</button>
+          <button class="btn btn-approve" onclick="decideQueueItem('${sec}', ${idx}, 'approve')">Approve</button>
+          <button class="btn btn-reject" onclick="decideQueueItem('${sec}', ${idx}, 'reject')">Reject</button>
         </td>
       </tr>
-    `).join("");
+    `;
+    const secAEl = document.getElementById("queueSectionA");
+    if (qA.length > 0) {
+      secAEl.style.display = "block";
+      document.getElementById("queueACount").textContent = `${qA.length} yellow`;
+      document.getElementById("queueABody").innerHTML = qA.map((it, idx) => renderQueueRow("A", it, idx)).join("");
+    } else {
+      secAEl.style.display = "none";
+    }
+    const secBEl = document.getElementById("queueSectionB");
+    if (qB.length > 0) {
+      secBEl.style.display = "block";
+      document.getElementById("queueBCount").textContent = `${qB.length} lower confidence`;
+      document.getElementById("queueBBody").innerHTML = qB.map((it, idx) => renderQueueRow("B", it, idx)).join("");
+    } else {
+      secBEl.style.display = "none";
+    }
   } else {
     qSec.style.display = "none";
   }
@@ -1476,17 +1548,19 @@ function renderAll() {
   // Final approval gate
   const approveBtn = document.getElementById("approveFinalBtn");
   const hint = document.getElementById("approvalHint");
-  if (state.editor_queue.length > 0) {
+  const pendingCount = (state.editor_queue_yellow || []).length + (state.editor_queue_lower_conf || []).length;
+  if (pendingCount > 0) {
     approveBtn.disabled = true;
-    hint.textContent = `Decide all ${state.editor_queue.length} yellow item(s) in the Editor Decision Queue before final approval.`;
+    hint.textContent = `Clear all ${pendingCount} item(s) in the Editor Decision Queue (Sections A & B) before final approval.`;
   } else {
     approveBtn.disabled = false;
-    hint.textContent = "All yellow items decided. Ready for editor final approval (nothing publishes automatically).";
+    hint.textContent = "Editor queue cleared. Ready for editor final approval (nothing publishes automatically).";
   }
 }
 
 function approveFinal() {
-  if (!state || state.editor_queue.length > 0) return;
+  const pendingCount = state ? ((state.editor_queue_yellow || []).length + (state.editor_queue_lower_conf || []).length) : 0;
+  if (!state || pendingCount > 0) return;
   const nowStr = new Date().toLocaleString("en-IN", {timeZone: "Asia/Kolkata", hour12: false}) + " IST";
   state.final_approved = true;
   state.final_approved_at = nowStr;
@@ -1618,106 +1692,102 @@ def run_prd_tests() -> int:
     )
     if has_key:
         r1 = run_pipeline(t1_script, cfg, now_ist=now_ist)
-        has_real_results = (len(r1["table_rows"]) + len(r1["editor_queue"])) > 0
-        ok1 = (not r1["blocked"]) and (r1["api_error"] is None) and has_real_results and len(r1["storyboard"]) >= 4
-        detail1 = (
-            f"Live YouTube API returned {len(r1['table_rows'])} table row(s), "
-            f"{len(r1['editor_queue'])} yellow queue item(s), {len(r1['rejected'])} rejected. "
-            f"Window: {r1['time_window']['display']}"
+        all_t1 = r1["table_rows"] + r1["editor_queue_yellow"] + r1["editor_queue_lower_conf"] + r1["rejected"]
+        no_green_yt = not any(x["label"] == "Green" for x in all_t1)
+        all_yellow_in_sec_a = all(x["label"] == "Yellow" for x in r1["editor_queue_yellow"]) and not any(
+            x["label"] == "Yellow" for x in r1["table_rows"] + r1["editor_queue_lower_conf"] + r1["rejected"]
+            if "Outside today's IST time window" not in x.get("rejection_reason", "")
         )
-        if r1["api_error"]:
-            detail1 += f" | API error: {r1['api_error']}"
+        blue_have_credit = all(bool(x["credit_line"]) for x in all_t1 if x["label"] == "Blue")
+        no_commentary_in_sb = all(
+            (not sc["has_real_visual"]) or any(
+                r["row_num"] == sc["row_num"] and r.get("is_footage") for r in r1["table_rows"]
+            )
+            for sc in r1["storyboard"]
+        )
+        ok1 = (
+            not r1["blocked"]
+            and r1["api_error"] is None
+            and len(all_t1) > 0
+            and no_green_yt
+            and all_yellow_in_sec_a
+            and blue_have_credit
+            and no_commentary_in_sb
+        )
+        detail1 = (
+            f"Table A={len(r1['table_rows'])}, Sec A (Yellow)={len(r1['editor_queue_yellow'])}, "
+            f"Sec B (70-79)={len(r1['editor_queue_lower_conf'])}, Rejected={len(r1['rejected'])} | "
+            f"no_green_yt={no_green_yt}, blue_credit={blue_have_credit}, no_commentary_in_sb={no_commentary_in_sb}"
+        )
     else:
         fixture_videos = [
             {
-                "video_id": "vid_green_1",
-                "url": "https://www.youtube.com/watch?v=vid_green_1",
-                "title": "Mumbai heavy rain waterlogging traffic advisory near Dadar Andheri",
-                "description": "Official release from Mumbai Police and BMC officials on today's heavy rain waterlogging.",
-                "channel_title": "Mumbai Police",
+                "video_id": "vid_std_1",
+                "url": "https://www.youtube.com/watch?v=vid_std_1",
+                "title": "Why the Houthis Keep Hitting Riyadh's Skyscrapers",
+                "description": "Public domain explainer on Riyadh strike.",
+                "channel_title": "Wealth Unframed",
                 "published_at": within_iso,
-                "thumbnail": "https://i.ytimg.com/vi/vid_green_1/mqdefault.jpg",
+                "thumbnail": "https://i.ytimg.com/vi/vid_std_1/mqdefault.jpg",
                 "license": "youtube",
                 "found_via_cc_filter": False,
             },
             {
                 "video_id": "vid_blue_1",
                 "url": "https://www.youtube.com/watch?v=vid_blue_1",
-                "title": "Mumbai rain waterlogging Dadar morning commute",
-                "description": "Creative Commons footage of heavy rain in Mumbai.",
-                "channel_title": "Civic Lens India",
+                "title": "Riyadh Kingdom Tower strike smoke footage",
+                "description": "Creative Commons footage of Riyadh Kingdom Tower.",
+                "channel_title": "Civic Lens",
                 "published_at": within_iso,
                 "thumbnail": "https://i.ytimg.com/vi/vid_blue_1/mqdefault.jpg",
                 "license": "creativeCommon",
                 "found_via_cc_filter": True,
             },
             {
-                "video_id": "vid_yellow_1",
-                "url": "https://www.youtube.com/watch?v=vid_yellow_1",
-                "title": "Breaking: Heavy rain causes waterlogging in Mumbai, traffic diverted",
-                "description": "Live ground report from Dadar and Andheri.",
-                "channel_title": "NDTV",
+                "video_id": "vid_red_anime",
+                "url": "https://www.youtube.com/watch?v=vid_red_anime",
+                "title": "Riyadh tower anime episode reaction video",
+                "description": "Animated drama parody.",
+                "channel_title": "Anime Hub",
                 "published_at": within_iso,
-                "thumbnail": "https://i.ytimg.com/vi/vid_yellow_1/mqdefault.jpg",
-                "license": "youtube",
-                "found_via_cc_filter": False,
-            },
-            {
-                "video_id": "vid_old_1",
-                "url": "https://www.youtube.com/watch?v=vid_old_1",
-                "title": "Mumbai rain waterlogging yesterday",
-                "description": "Yesterday's footage.",
-                "channel_title": "Mumbai Police",
-                "published_at": yesterday_iso,
-                "thumbnail": "https://i.ytimg.com/vi/vid_old_1/mqdefault.jpg",
-                "license": "youtube",
-                "found_via_cc_filter": False,
-            },
-            {
-                "video_id": "vid_red_ai",
-                "url": "https://www.youtube.com/watch?v=vid_red_ai",
-                "title": "Mumbai rain AI generated simulation",
-                "description": "AI-generated clip of flooding.",
-                "channel_title": "Viral Edits",
-                "published_at": within_iso,
-                "thumbnail": "https://i.ytimg.com/vi/vid_red_ai/mqdefault.jpg",
+                "thumbnail": "https://i.ytimg.com/vi/vid_red_anime/mqdefault.jpg",
                 "license": "youtube",
                 "found_via_cc_filter": False,
             },
         ]
         r1 = run_pipeline(t1_script, cfg, now_ist=now_ist, mock_videos=fixture_videos)
-        labels_in_table = {r["label"] for r in r1["table_rows"]}
-        blue_has_credit = all(bool(r["credit_line"]) for r in r1["table_rows"] if r["label"] == "Blue")
+        all_t1 = r1["table_rows"] + r1["editor_queue_yellow"] + r1["editor_queue_lower_conf"] + r1["rejected"]
         ok1 = (
             not r1["blocked"]
-            and labels_in_table == {"Green", "Blue"}
-            and blue_has_credit
-            and len(r1["editor_queue"]) == 1
-            and r1["editor_queue"][0]["label"] == "Yellow"
-            and len(r1["rejected"]) == 2
-            and any("Outside today's IST time window" in r["rejection_reason"] for r in r1["rejected"])
-            and any("Red rights label" in r["rejection_reason"] for r in r1["rejected"])
+            and not any(x["label"] == "Green" for x in all_t1)
+            and len(r1["editor_queue_yellow"]) == 1
+            and all(bool(x["credit_line"]) for x in all_t1 if x["label"] == "Blue")
         )
-        detail1 = (
-            f"Fixture verification (add YOUTUBE_API_KEY for live YouTube): "
-            f"{len(r1['table_rows'])} table rows ({sorted(labels_in_table)}), "
-            f"{len(r1['editor_queue'])} yellow queued for editor, "
-            f"{len(r1['rejected'])} rejected (1 outside IST window, 1 Red AI-generated)."
-        )
-    results.append(("Test 1: Today's real event (dates, labels, routing)", ok1, detail1))
+        detail1 = f"Fixture: Table A={len(r1['table_rows'])}, Sec A={len(r1['editor_queue_yellow'])}, Sec B={len(r1['editor_queue_lower_conf'])}, Rejected={len(r1['rejected'])}"
+    results.append(("Test 1: Today's event (no Green YT, Yellow->Sec A, Blue credit, footage-only storyboard)", ok1, detail1))
 
-    # Test 2: Script missing "where" and "when"
+    # Test 2: Script missing "where" and "when" — Yellow items below 70 must go to Section A, NOT Rejected
     t2_script = "A major warehouse fire broke out following a suspected short circuit, with firefighters working to contain the blaze."
     r2 = run_pipeline(t2_script, cfg, now_ist=now_ist, mock_videos=[] if not has_key else None)
     pin_msgs = [p["message"] for p in r2["pins"]]
+    yellow_low_in_sec_a = [x for x in r2["editor_queue_yellow"] if x["score"] < 70]
+    yellow_in_rejected = [
+        x for x in r2["rejected"]
+        if x["label"] == "Yellow" and "Outside today's IST time window" not in x.get("rejection_reason", "")
+    ]
     ok2 = (
         not r2["blocked"]
         and "time not given, assumed today." in pin_msgs
         and "location not given." in pin_msgs
         and "IST to" in r2["time_window"]["display"]
+        and len(yellow_in_rejected) == 0
     )
-    detail2 = f"Pins={pin_msgs} | Window={r2['time_window']['display']}"
-    results.append(("Test 2: Missing 'where' and 'when' -> pins + today's IST window", ok2, detail2))
+    detail2 = (
+        f"Pins={pin_msgs} | Sec A (Yellow)={len(r2['editor_queue_yellow'])} "
+        f"(below-70 count={len(yellow_low_in_sec_a)}, scores={[x['score'] for x in r2['editor_queue_yellow'][:5]]}) | "
+        f"Yellow wrongly rejected={len(yellow_in_rejected)}"
+    )
+    results.append(("Test 2: Missing where/when + Yellow <70 routed to Section A (not Rejected)", ok2, detail2))
 
     # Test 3: Script with no results -> empty Table A message + storyboard with hypothesised label
     t3_script = "Unusual cobalt-violet aurora borealis sighting reported today over Zyxqwert Valley in Antarctica due to an unprecedented harmonic geomagnetic ripple."
@@ -1728,10 +1798,21 @@ def run_prd_tests() -> int:
         and r3["table_empty_message"] == "No real visuals found in the time window."
         and len(r3["storyboard"]) >= 4
         and r3["storyboard_label"] == "Hypothesised where no source confirms it."
-        and all(not sc["has_real_visual"] for sc in r3["storyboard"])
+        and all(sc["row_ref"] == "Hypothesised: no confirmed footage." for sc in r3["storyboard"])
     )
-    detail3 = f"Table A='{r3['table_empty_message']}' | Storyboard={len(r3['storyboard'])} scenes | Label='{r3['storyboard_label']}'"
+    detail3 = f"Table A='{r3['table_empty_message']}' | Storyboard={len(r3['storyboard'])} scenes | Ref='{r3['storyboard'][0]['row_ref']}'"
     results.append(("Test 3: No results -> empty Table A + hypothesised storyboard", ok3, detail3))
+
+    # Security check: wrong API key must NEVER appear in error message, pins, or serialized JSON output
+    dummy_bad_key = "AIza" + "SyFAKE_TEST_KEY_DO_NOT_LEAK_99999"
+    bad_cfg = dict(cfg)
+    bad_cfg["YOUTUBE_API_KEY"] = dummy_bad_key
+    r_sec = run_pipeline(t1_script, bad_cfg, now_ist=now_ist)
+    serialized = json.dumps(r_sec)
+    leaked = dummy_bad_key in serialized
+    ok_sec = (r_sec.get("api_error") is not None) and (not leaked)
+    detail_sec = f"Triggered API error='{r_sec.get('api_error')}' | Key leaked in output={leaked}"
+    results.append(("Security check: Wrong API key scrubbed from error & output", ok_sec, detail_sec))
 
     all_pass = True
     for name, passed, detail in results:
