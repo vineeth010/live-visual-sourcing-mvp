@@ -1,0 +1,16 @@
+# Secrets & local config — NEVER commit
+config.env
+.env
+.env.*
+!.env.example
+!config.env.example
+
+# Vercel local state
+.vercel
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
